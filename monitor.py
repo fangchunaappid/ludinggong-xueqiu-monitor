@@ -1,19 +1,33 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""ludinggong-xueqiu-monitor — 老舅雪球帖增量监控
+"""ludinggong-xueqiu-monitor — 老舅雪球帖增量监控（免 Token 版）
 
   1. 抓取 xueqiu.com 用户时间线（UID 8790885129 = 老舅）；
   2. 只收原创帖（转发跳过）；
   3. 增量去重：优先雪球 id，退化 (日期, 正文) 与 (日期, 正文前30字) 双键，历史绝不重复；
   4. 新帖追加进 data/posts.json（新→旧），有新帖推送飞书（仅成功入库通知，无新帖不推）。
 
+免 Token 原理：
+  雪球对未登录访客会在首页下发访客态 xq_a_token（uid=-1），带着它请求
+  /v4/statuses/user_timeline.json 第 1 页即可拿到最新约 6 条帖子。
+  所以整个流程不需要任何账号 Cookie、不需要 Secret，也不会「到期」。
+
+  匿名态的限制：只有第 1 页（约 6 条），翻页会返回 400016 要求登录。
+  按 15~30 分钟一次的定时触发，6 条/次足够覆盖增量。
+
+  兼容：如果 Secrets 里仍配着 XQ_COOKIE，会先用登录态抓（可翻深页）；
+  登录态失败（过期/被风控）时自动回退匿名，不会再整轮失败。
+
 用法：
-  XQ_COOKIE="xq_a_token=...; xqat=..." FEISHU_WEBHOOK="https://..." python3 monitor.py
+  python3 monitor.py                 # 免 Token，匿名抓取
+  python3 monitor.py --dry-run       # 只打印会新增什么，不写文件
+  XQ_COOKIE="xq_a_token=...; xqat=..." python3 monitor.py   # 可选，登录态
 
 环境变量：
   XUEQIU_UID      可选，默认 8790885129
-  XQ_COOKIE       必填，雪球登录 Cookie（社交时间线接口必须登录态；GitHub Secrets 配置）
-  FEISHU_WEBHOOK  必填，飞书自定义机器人 Webhook
+  XQ_COOKIE       可选，雪球登录 Cookie；不配就走匿名（推荐）
+  FEISHU_WEBHOOK  可选，飞书自定义机器人 Webhook
+  XQ_GUEST_PAGES  可选，匿名模式最多翻几页，默认 1（匿名只放行第 1 页）
 """
 import html as htmllib
 import json
@@ -28,14 +42,21 @@ DATA = os.path.join(BASE, "data", "posts.json")
 UID = os.environ.get("XUEQIU_UID", "8790885129")
 COOKIE = os.environ.get("XQ_COOKIE", "").strip()
 FEISHU = os.environ.get("FEISHU_WEBHOOK", "").strip()
+DRY_RUN = "--dry-run" in sys.argv
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-      "(KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36 Edg/155.0.0.0")
-MAX_PAGES = 30          # 兜底上限；正常第 1~2 页即撞上已知旧帖
+      "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+MAX_PAGES = 30                       # 登录态下的兜底上限
+GUEST_PAGES = max(1, int(os.environ.get("XQ_GUEST_PAGES", "1") or 1))
 PAGE_DELAY = 1.5
 
 # 雪球挂了阿里云 WAF：普通 urllib 的 TLS 指纹会被直接拦截，
 # 必须用 curl_cffi 模拟真实 Chrome TLS 指纹（requirements.txt 提供）。
 from curl_cffi import requests as _creq  # noqa: E402
+
+# 不同指纹轮流试，单个指纹被风控时换一个还能过
+IMPERSONATIONS = ("chrome124", "chrome131", "chrome123", "edge101")
+# 领访客 Cookie 的入口页，首页失败时再试备用页
+SEED_URLS = ("https://xueqiu.com/", "https://xueqiu.com/hq")
 
 
 def sanitize_pii(text):
@@ -50,44 +71,67 @@ class ApiError(RuntimeError):
     pass
 
 
-def http_json(url):
-    """匿名：先 GET 首页领 WAF 通行证再打接口；有 Cookie 则直接带 Cookie 打。"""
-    api_h = {
+def open_session(impersonate):
+    """开一个会话并领访客 Cookie（xq_a_token）。领不到返回 None。"""
+    s = _creq.Session(impersonate=impersonate)
+    for u in SEED_URLS:
+        try:
+            s.get(u, headers={"User-Agent": UA}, timeout=30)
+        except Exception:  # noqa: BLE001
+            continue
+        if s.cookies.get("xq_a_token"):
+            return s
+    return s if s.cookies.get("xq_a_token") else None
+
+
+def api_json(s, url, referer=True):
+    h = {
         "User-Agent": UA,
-        "Referer": "https://www.xueqiu.com/u/%s" % UID,
         "X-Requested-With": "XMLHttpRequest",
         "Accept": "*/*",
     }
-    if COOKIE:
-        s = _creq.Session(impersonate="chrome124")
-        r = s.get(url, headers={**api_h, "Cookie": COOKIE}, timeout=30)
-    else:
-        s = _creq.Session(impersonate="chrome124")
-        s.get("https://www.xueqiu.com/", headers={"User-Agent": UA}, timeout=30)
-        r = s.get(url, headers=api_h, timeout=30)
+    if referer:
+        h["Referer"] = "https://www.xueqiu.com/u/%s" % UID
+    r = s.get(url, headers=h, timeout=30)
     try:
         j = r.json()
-    except Exception:
-        raise ApiError("非JSON响应(HTTP %s): %r" % (r.status_code, r.text[:120]))
+    except Exception:  # noqa: BLE001
+        raise ApiError("非JSON响应(HTTP %s, 疑似WAF): %r" % (r.status_code, r.text[:100]))
     if j.get("error_description") or j.get("error_code"):
-        raise ApiError("HTTP %s: %s" % (r.status_code, j.get("error_description")))
+        raise ApiError("HTTP %s: %s(%s)" % (r.status_code,
+                                            j.get("error_description"), j.get("error_code")))
     return j
 
 
 def fetch_page(page):
-    """真接口：www 域 v4（旧 xueqiu.com/statuses/user/timeline.json 已 404 下线）。"""
+    """按 登录态 → 匿名(多指纹) 的顺序抓一页，返回 JSON。
+
+    每次调用都新建会话，避免上一轮被风控的会话污染下一轮。
+    """
     url = "https://www.xueqiu.com/v4/statuses/user_timeline.json?page=%d&user_id=%s" % (page, UID)
-    errs = []
-    for attempt in range(2):
+    attempts = []
+    if COOKIE:
+        attempts.append(("登录态", lambda: _creq.Session(impersonate="chrome124")))
+    for imp in IMPERSONATIONS:
+        attempts.append((imp, lambda imp=imp: open_session(imp)))
+
+    errors = []
+    for label, factory in attempts:
         try:
-            j = http_json(url)
-            if j.get("statuses"):
+            s = factory()
+            if s is None:
+                errors.append("%s: 未领到访客Cookie" % label)
+                continue
+            j = api_json(s, url)
+            sts = j.get("statuses") or []
+            if sts:
+                print("  抓取通道：%s（第 %d 页 %d 条）" % (label, page, len(sts)))
                 return j
-            errs.append("空列表")
-        except ApiError as e:
-            errs.append(str(e)[:100])
+            errors.append("%s: 空列表" % label)
+        except Exception as e:  # noqa: BLE001
+            errors.append("%s: %s" % (label, str(e)[:80]))
         time.sleep(2)
-    raise RuntimeError("接口失败: " + " | ".join(errs))
+    raise RuntimeError("缩略接口失败 → " + " | ".join(errors))
 
 
 def fetch_full_text(sid):
@@ -95,7 +139,10 @@ def fetch_full_text(sid):
     url = "https://api.xueqiu.com/statuses/show.json?id=%s" % sid
     for attempt in range(2):
         try:
-            j = http_json(url)
+            s = open_session("chrome124")
+            if s is None:
+                return ""
+            j = api_json(s, url)
             return clean_text(j.get("text") or "")
         except Exception as e:  # noqa: BLE001
             if attempt:
@@ -131,15 +178,15 @@ def feishu(text):
                                  headers={"Content-Type": "application/json"})
     try:
         urllib.request.urlopen(req, timeout=15)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         print("飞书通知失败:", e)
 
 
 def main():
     if COOKIE:
-        print("已配置 XQ_COOKIE，登录态抓取（可翻深页）")
+        print("检测到 XQ_COOKIE：先试登录态，失败自动回退匿名（免 Token）")
     else:
-        print("未配置 XQ_COOKIE，匿名抓取（第 1 页，日常增量足够）")
+        print("未配置 XQ_COOKIE：匿名访客态抓取（免 Token，第 1 页）")
 
     if not os.path.exists(DATA):
         print("底库不存在：%s" % DATA)
@@ -151,17 +198,20 @@ def main():
     known_keys = {(p["date"], norm(p["text"])) for p in posts}
     known_keys30 = {(p["date"], norm(p["text"])[:30]) for p in posts}
 
+    max_pages = MAX_PAGES if COOKIE else GUEST_PAGES
     new_posts = []
     repaired = []          # 本轮补全正文的老帖 id
     hit_known = False
     pages_fetched = 0
-    for page in range(1, MAX_PAGES + 1):
+    for page in range(1, max_pages + 1):
         try:
             j = fetch_page(page)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             print("第 %d 页抓取失败: %s" % (page, e))
-            feishu("⚠️ 老舅雪球监控失败：第 %d 页抓取异常 %s，请检查 XQ_COOKIE 是否过期" % (page, e))
-            sys.exit(1)
+            if page == 1:
+                feishu("⚠️ 老舅雪球监控失败：第 1 页抓取异常 %s" % str(e)[:120])
+                sys.exit(1)
+            break
         sts = j.get("statuses") or []
         pages_fetched += 1
         if not sts:
@@ -244,6 +294,11 @@ def main():
     if repaired:
         print("修复历史截断帖 %d 条" % len(repaired))
     db["meta"]["updated"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    if DRY_RUN:
+        print("[dry-run] 不写文件。新增 %d 条：" % len(new_posts))
+        for p in new_posts:
+            print("  - %s %s %s" % (p["date"], p.get("id"), p["text"][:60].replace("\n", " ")))
+        return
     with open(DATA, "w", encoding="utf-8") as f:
         json.dump(db, f, ensure_ascii=False, indent=1)
 
