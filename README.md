@@ -7,8 +7,13 @@
 - 触发：**cron-job.org 外部触发（推荐，准时）** + GitHub Actions schedule 兜底（可能有延迟）
 - 去重：优先按**雪球 id**，退化 **(日期, 正文)** 与 **(日期, 正文前30字)** 双键，历史绝不重复
 - 收**原创帖 + 回复帖**（含转发式回复中的本人评论），无评论的纯转发跳过
-- 接口：`https://www.xueqiu.com/v4/statuses/user_timeline.json`（旧接口已 404 下线；匿名可拉第 1 页，配 Cookie 可翻深页）
-- `XQ_COOKIE` **可选**：不配置则匿名抓第 1 页（日常增量足够）；配置后可翻更深页，用于长时间中断后的补抓
+- 接口：`https://www.xueqiu.com/v4/statuses/user_timeline.json`（旧接口已 404 下线）
+- **不需要任何 Token / Cookie**：脚本先访问 `https://xueqiu.com/` 领访客态 `xq_a_token`（uid=-1），
+  带着它请求时间线第 1 页即可拿到最新约 6 条；匿名只放行第 1 页，翻页返回 400016 要求登录
+- 抓取通道按「登录态 → 匿名（chrome124 / chrome131 / chrome123 / edge101 多指纹轮试）」逐级降级，
+  某一档被风控就自动换下一档，单轮不会再整体失败
+- `XQ_COOKIE` **可选**：不配置走匿名（15~30 分钟一次触发，6 条/次足够）；
+  若 Secrets 里还留着旧的（已过期）Cookie，脚本会先试它、失败自动回退匿名，无需手动删除
 - 飞书通知格式（不含正文、无新帖不推）：
   > ✅ 已成功将 N 条老舅的雪球帖加入帖子库（posts.json）（日期区间）
   > ⚠️ 失败时推送告警（Cookie 过期 / 抓取异常）
@@ -32,8 +37,8 @@
 
 | Secret | 说明 |
 |---|---|
-| `XQ_COOKIE` | 浏览器登录 xueqiu.com 后的 Cookie（至少含 `xq_a_token`、`xqat`）；过期后监控会飞书告警，重新复制更新即可 |
-| `FEISHU_WEBHOOK` | 飞书自定义机器人 Webhook |
+| `XQ_COOKIE` | **可选**。浏览器登录 xueqiu.com 后的 Cookie（至少含 `xq_a_token`、`xqat`）。只在需要翻深页补抓（长时间中断后）时才配；配了但过期也不要紧，脚本会自动回退匿名 |
+| `FEISHU_WEBHOOK` | 可选，飞书自定义机器人 Webhook；不配则只写库不通知 |
 
 ## 手动触发
 
