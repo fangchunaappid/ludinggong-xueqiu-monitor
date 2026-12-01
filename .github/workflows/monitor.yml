@@ -38,6 +38,8 @@ jobs:
       - name: Run monitor
         env:
           XUEQIU_UID: "8790885129"
+          # 默认不配置：没有这个 Secret 时脚本走匿名访客态抓取（免 Token）。
+          # 仅在需要补抓超过首屏 6 条的历史空档时，临时加一个新鲜的 XQ_COOKIE，跑完删掉。
           XQ_COOKIE: ${{ secrets.XQ_COOKIE }}
           FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
         run: python monitor.py
